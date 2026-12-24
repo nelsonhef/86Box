@@ -94,6 +94,10 @@ typedef struct voodoo_state_t {
     int lod_frac[2];
 
     uint32_t stipple;
+
+    /*TMU1's (1 << 48) / W and the LOD term from it, for TMU0 to use*/
+    int64_t w_reciprocal;
+    int     w_reciprocal_log2;
 } voodoo_state_t;
 
 #ifdef ENABLE_VOODOO_RENDER_LOG
