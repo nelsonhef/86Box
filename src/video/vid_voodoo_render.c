@@ -98,6 +98,13 @@ typedef struct voodoo_state_t {
     /*TMU1's (1 << 48) / W and the LOD term from it, for TMU0 to use*/
     int64_t w_reciprocal;
     int     w_reciprocal_log2;
+
+    /*What a pixel adds to ib..ia, to tmu0_s..texel_count and to z, in the order of those. The recompiled code
+      adds several at once.*/
+    _Alignas(16) uint32_t pixel_step_rgba[4];
+    uint64_t pixel_step_stw[7];
+    uint32_t pixel_step_count[2];
+    uint32_t pixel_step_z;
 } voodoo_state_t;
 
 #ifdef ENABLE_VOODOO_RENDER_LOG
@@ -829,6 +836,33 @@ voodoo_codegen_tiled_key(const voodoo_params_t *params)
     return (params->col_tiled ? 1 : 0) | (params->aux_tiled ? 2 : 0);
 }
 
+#ifndef NO_CODEGEN
+/*Fills state->pixel_step_*, for the drawing direction.*/
+static void
+voodoo_codegen_pixel_steps(const voodoo_params_t *params, voodoo_state_t *state)
+{
+    const uint64_t dir = state->xdir > 0 ? 1 : -1;
+
+    state->pixel_step_rgba[0]  = params->dBdX * (uint32_t) dir;
+    state->pixel_step_rgba[1]  = params->dGdX * (uint32_t) dir;
+    state->pixel_step_rgba[2]  = params->dRdX * (uint32_t) dir;
+    state->pixel_step_rgba[3]  = params->dAdX * (uint32_t) dir;
+    state->pixel_step_stw[0]   = params->tmu[0].dSdX * dir;
+    state->pixel_step_stw[1]   = params->tmu[0].dTdX * dir;
+    state->pixel_step_stw[2]   = params->tmu[0].dWdX * dir;
+    state->pixel_step_stw[3]   = params->tmu[1].dSdX * dir;
+    state->pixel_step_stw[4]   = params->tmu[1].dTdX * dir;
+    state->pixel_step_stw[5]   = params->tmu[1].dWdX * dir;
+    state->pixel_step_stw[6]   = params->dWdX * dir;
+    state->pixel_step_count[0] = 1;
+    state->pixel_step_count[1] = 0; /*texel_count, which nothing reads*/
+    state->pixel_step_z        = params->dZdX * (uint32_t) dir;
+}
+
+_Static_assert(offsetof(voodoo_state_t, w) == offsetof(voodoo_state_t, tmu0_s) + 6 * sizeof(int64_t), "tmu0_s..w have to be in the order of pixel_step_stw");
+_Static_assert(offsetof(voodoo_state_t, texel_count) == offsetof(voodoo_state_t, w) + sizeof(int64_t) + sizeof(int32_t), "pixel_count and texel_count have to follow w");
+#endif
+
 #if (defined __amd64__ || defined _M_X64 || defined __aarch64__ || defined _M_ARM64)
 /*Whether the drawn alpha goes to the alpha planes.*/
 static inline int
@@ -1020,9 +1054,10 @@ voodoo_half_triangle(voodoo_t *voodoo, voodoo_params_t *params, voodoo_state_t *
         }
     }
 #ifndef NO_CODEGEN
-    if (voodoo->use_recompiler)
+    if (voodoo->use_recompiler) {
         voodoo_draw = voodoo_get_block(voodoo, params, state, odd_even);
-    else
+        voodoo_codegen_pixel_steps(params, state);
+    } else
         voodoo_draw = NULL;
 #endif
 

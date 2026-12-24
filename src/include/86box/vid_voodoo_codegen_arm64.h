@@ -101,11 +101,15 @@
  *   v9      = neon_ff_w constant {0xFF,...}     (callee-saved)
  *   v10     = neon_ff_b constant {0x00FFFFFF,0,0,0} (callee-saved)
  *   v11     = hoisted fogColor (packed bytes, callee-saved; only when fog enabled)
- *   v12     = hoisted RGBA deltas {dBdX,dGdX,dRdX,dAdX} (callee-saved)
+ *   v12     = RGBA steps, state->pixel_step_rgba (callee-saved)
  *   v13     = color-before-fog copy for ACOLORBEFOREFOG (callee-saved)
- *   v14     = hoisted TMU1 ST deltas {dSdX_1,dTdX_1}    (callee-saved)
- *   v15     = hoisted TMU0 ST deltas {dSdX_0,dTdX_0}    (callee-saved)
- *   v16-v31 = scratch (caller-saved)
+ *   v16-v17 = scratch (caller-saved)
+ *   v18     = iterated {ib,ig,ir,ia}, not in memory during the loop
+ *   v19-v22 = iterated {tmu0_s,tmu0_t}, {tmu0_w,tmu1_s}, {tmu1_t,tmu1_w},
+ *             {w,pixel_count:texel_count}, also stored for every pixel
+ *   v23-v26 = their steps, state->pixel_step_stw
+ *   v27     = iterated z, not in memory during the loop
+ *   v28     = its step
  * ======================================================================== */
 
 /*
@@ -675,6 +679,12 @@ arm64_codegen_check_emit_bounds(int block_pos, int emit_size)
 /* LDP Wt1, Wt2, [Xn, #imm] -- signed offset load pair (32-bit, imm multiple of 4) */
 #define ARM64_LDP_OFF_W(t1, t2, n, imm) (0x29400000 | ((((imm) >> 2) & 0x7F) << 15) | Rt2(t2) | Rn(n) | Rt(t1))
 
+/* STP Qt1, Qt2, [Xn, #imm] -- SIMD store pair (128-bit NEON) */
+#define ARM64_STP_Q(t1, t2, n, imm) (0xAD000000 | ((((imm) >> 4) & 0x7F) << 15) | Rt2(t2) | Rn(n) | Rt(t1))
+
+/* LDP Qt1, Qt2, [Xn, #imm] -- SIMD load pair (128-bit NEON) */
+#define ARM64_LDP_Q(t1, t2, n, imm) (0xAD400000 | ((((imm) >> 4) & 0x7F) << 15) | Rt2(t2) | Rn(n) | Rt(t1))
+
 /* STP Dt1, Dt2, [Xn, #imm] -- SIMD store pair (64-bit NEON) */
 #define ARM64_STP_D(t1, t2, n, imm) (0x6D000000 | (((imm >> 3) & 0x7F) << 15) | Rt2(t2) | Rn(n) | Rt(t1))
 
@@ -989,6 +999,12 @@ arm64_codegen_check_branch_offset(const char *kind, int32_t off, int imm_bits)
  * Section 29: NEON Load / Store
  * ======================================================================== */
 
+/* LDR St, [Xn, #off] */
+#define ARM64_LDR_S(t, n, off) (0xBD400000 | OFFSET12_W(off) | Rn(n) | Rt(t))
+
+/* STR St, [Xn, #off] */
+#define ARM64_STR_S(t, n, off) (0xBD000000 | OFFSET12_W(off) | Rn(n) | Rt(t))
+
 /* LDR Dt, [Xn, #off] -- 64-bit SIMD immediate offset */
 #define ARM64_LDR_D(t, n, off) (0xFD400000 | OFFSET12_X(off) | Rn(n) | Rt(t))
 
@@ -1084,6 +1100,9 @@ arm64_codegen_check_branch_offset(const char *kind, int32_t off, int imm_bits)
 #define STATE_tex_lod      440  /* int *[2], stride 8: stored mip level per LOD index */
 #define STATE_lod_frac     588  /* [2] array, stride 4 */
 #define STATE_stipple      596
+#define STATE_step_rgba    ((int) offsetof(voodoo_state_t, pixel_step_rgba))
+#define STATE_step_stw     ((int) offsetof(voodoo_state_t, pixel_step_stw))
+#define STATE_step_z       ((int) offsetof(voodoo_state_t, pixel_step_z))
 
 /* voodoo_params_t offsets (base register: x1) */
 #define PARAMS_dBdX         48  /* base of {dB,dG,dR,dA,dZ}dX block */
@@ -1808,28 +1827,21 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
     }
 
     /* ================================================================
-     * Hoist loop-invariant NEON deltas into callee-saved V registers
+     * Load the iterators and their steps
      * ================================================================
      *
-     * These delta vectors are loaded from params once here and reused
-     * every pixel iteration, avoiding redundant memory loads.
-     *
-     *   v12 = {dBdX, dGdX, dRdX, dAdX}  (RGBA color deltas, 4x32)
-     *   v15 = {dSdX_0, dTdX_0}           (TMU0 ST deltas, 2x64)
-     *   v14 = {dSdX_1, dTdX_1}           (TMU1 ST deltas, 2x64, if dual TMU)
+     * The colours and z stay in registers during the loop. S, T and W are
+     * also stored for every pixel, to get them into general registers.
      */
-
-    /* v12 = RGBA deltas (PARAMS_dBdX=48, loaded via ADD+LD1) */
-    addlong(ARM64_ADD_IMM_X(16, 1, PARAMS_dBdX));
-    addlong(ARM64_LD1_V4S(12, 16));
-
-    /* v15 = TMU0 ST deltas (PARAMS_tmu0_dSdX=144, Q-aligned) */
-    addlong(ARM64_LDR_Q(15, 1, PARAMS_tmu0_dSdX));
-
-    /* v14 = TMU1 ST deltas (PARAMS_tmu1_dSdX=240, Q-aligned) */
-    if (voodoo->dual_tmus) {
-        addlong(ARM64_LDR_Q(14, 1, PARAMS_tmu1_dSdX));
-    }
+    addlong(ARM64_ADD_IMM_X(16, 0, STATE_ib));
+    addlong(ARM64_LD1_V4S(18, 16));
+    addlong(ARM64_LDR_Q(12, 0, STATE_step_rgba));
+    addlong(ARM64_LDR_S(27, 0, STATE_z));
+    addlong(ARM64_LDR_S(28, 0, STATE_step_z));
+    addlong(ARM64_LDP_Q(19, 20, 0, STATE_tmu0_s));
+    addlong(ARM64_LDP_Q(21, 22, 0, STATE_tmu1_t));
+    addlong(ARM64_LDP_Q(23, 24, 0, STATE_step_stw));
+    addlong(ARM64_LDP_Q(25, 26, 0, STATE_step_stw + 32));
 
     /* v11 = fogColor (packed bytes, triangle-invariant).
      * FOG_CONSTANT uses v11 as packed 8B.
@@ -1846,7 +1858,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
     addlong(ARM64_LDP_OFF_X(8, 9, 0, STATE_fb_mem));
 
     /* Load STATE_x into w28 once before the loop.
-     * Subsequent iterations update w28 via MOV w28, w5 at the loop tail,
+     * Subsequent iterations update w28 at the loop tail,
      * so the value is always current without reloading from memory. */
     addlong(ARM64_LDR_W(28, 0, STATE_x));
 
@@ -2084,8 +2096,8 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
      * depth = state->z >> 12, clamped to [0, 0xFFFF]
      * ================================================================ */
     if (!(params->fbzMode & FBZ_W_BUFFER)) {
-        /* LDR w10, [x0, #STATE_z] */
-        addlong(ARM64_LDR_W(10, 0, STATE_z));
+        /* FMOV w10, s27 -- z */
+        addlong(ARM64_FMOV_W_S(10, 27));
 
         /* ASR w10, w10, #12 */
         addlong(ARM64_ASR_IMM(10, 10, 12));
@@ -2763,9 +2775,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
 
     /* Cache iterated BGRA pack in v6 (NEON scratch, free during color combine) */
     if (needs_iter_bgra) {
-        addlong(ARM64_ADD_IMM_X(16, 0, STATE_ib));
-        addlong(ARM64_LD1_V4S(6, 16));
-        addlong(ARM64_SSHR_V4S(6, 6, 12));
+        addlong(ARM64_SSHR_V4S(6, 18, 12));
         addlong(ARM64_SQXTN_4H_4S(6, 6));
         addlong(ARM64_SQXTUN_8B_8H(6, 6));
     }
@@ -2853,7 +2863,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
         switch (a_sel) {
             case A_SEL_ITER_A:
                 /* w14 = CLAMP(state->ia >> 12) */
-                addlong(ARM64_LDR_W(14, 0, STATE_ia));
+                addlong(ARM64_UMOV_W_S(14, 18, 3));
                 addlong(ARM64_ASR_IMM(14, 14, 12));
                 /* Clamp to [0, 0xFF] */
                 addlong(ARM64_MOVZ_W(10, 0xFF));
@@ -2888,7 +2898,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
                     addlong(ARM64_MOV_REG(15, 14));
                 } else {
                     /* Compute CLAMP(state->ia >> 12) */
-                    addlong(ARM64_LDR_W(15, 0, STATE_ia));
+                    addlong(ARM64_UMOV_W_S(15, 18, 3));
                     addlong(ARM64_ASR_IMM(15, 15, 12));
                     addlong(ARM64_MOVZ_W(10, 0xFF));
                     addlong(ARM64_BIC_REG_ASR(15, 15, 15, 31));  /* zero if negative */
@@ -2901,7 +2911,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
                 addlong(ARM64_LDRB_IMM(15, 1, PARAMS_color0 + 3));
                 break;
             case CCA_LOCALSELECT_ITER_Z:
-                addlong(ARM64_LDR_W(15, 0, STATE_z));
+                addlong(ARM64_FMOV_W_S(15, 27));
                 /* Ensure w10 = 0xFF for clamping if a_sel != ITER_A */
                 if (a_sel != A_SEL_ITER_A) {
                     addlong(ARM64_MOVZ_W(10, 0xFF));
@@ -3098,7 +3108,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
                     /* Need to compute a_local if not done above */
                     switch (cca_localselect) {
                         case CCA_LOCALSELECT_ITER_A:
-                            addlong(ARM64_LDR_W(4, 0, STATE_ia));
+                            addlong(ARM64_UMOV_W_S(4, 18, 3));
                             addlong(ARM64_ASR_IMM(4, 4, 12));
                             addlong(ARM64_MOVZ_W(10, 0xFF));
                             addlong(ARM64_BIC_REG_ASR(4, 4, 4, 31));   /* zero if negative */
@@ -3109,7 +3119,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
                             addlong(ARM64_LDRB_IMM(4, 1, PARAMS_color0 + 3));
                             break;
                         case CCA_LOCALSELECT_ITER_Z:
-                            addlong(ARM64_LDR_W(4, 0, STATE_z));
+                            addlong(ARM64_FMOV_W_S(4, 27));
                             addlong(ARM64_ASR_IMM(4, 4, 20));
                             addlong(ARM64_MOVZ_W(10, 0xFF));
                             addlong(ARM64_BIC_REG_ASR(4, 4, 4, 31));   /* zero if negative */
@@ -3277,14 +3287,14 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
 
                 case FOG_Z:
                     /* fog_a = (z >> 20) & 0xff -- match interpreter */
-                    addlong(ARM64_LDR_W(4, 0, STATE_z));
+                    addlong(ARM64_FMOV_W_S(4, 27));
                     addlong(ARM64_LSR_IMM(4, 4, 20));
                     addlong(ARM64_AND_MASK(4, 4, 8));
                     break;
 
                 case FOG_ALPHA:
                     /* fog_a = CLAMP(ia >> 12) */
-                    addlong(ARM64_LDR_W(4, 0, STATE_ia));
+                    addlong(ARM64_UMOV_W_S(4, 18, 3));
                     addlong(ARM64_ASR_IMM(4, 4, 12));
                     /* Clamp to [0, 0xFF] */
                     addlong(ARM64_MOVZ_W(10, 0xFF));
@@ -3964,106 +3974,17 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
      * x86-64 ref: lines 3256-3445
      * ================================================================== */
 
-    /* ib/ig/ir/ia increment (4 x int32, contiguous at STATE_ib=472).
-     * 472 is not 16-byte aligned, so use ADD+LD1 instead of LDR Q.
-     * RGBA deltas are hoisted in v12 from the prologue. */
-    addlong(ARM64_ADD_IMM_X(16, 0, STATE_ib));    /* x16 = &state->ib */
-    addlong(ARM64_LD1_V4S(0, 16));                 /* v0 = {ib, ig, ir, ia} */
-    if (state->xdir > 0) {
-        addlong(ARM64_ADD_V4S(0, 0, 12));
-    } else {
-        addlong(ARM64_SUB_V4S(0, 0, 12));
-    }
-    addlong(ARM64_ST1_V4S(0, 16));  /* store v0 back to [x16] (= &state->ib) */
-
-    /* Z increment */
-    /* LDR w4, [x0, #STATE_z] */
-    addlong(ARM64_LDR_W(4, 0, STATE_z));
-    /* LDR w5, [x1, #PARAMS_dZdX] */
-    addlong(ARM64_LDR_W(5, 1, PARAMS_dZdX));
-    if (state->xdir > 0) {
-        addlong(ARM64_ADD_REG(4, 4, 5));
-    } else {
-        addlong(ARM64_SUB_REG(4, 4, 5));
-    }
-    addlong(ARM64_STR_W(4, 0, STATE_z));
-
-    /* TMU0 s/t increment (64-bit add/sub).
-     * TMU0 ST deltas are hoisted in v15 from the prologue. */
-    addlong(ARM64_LDR_Q(0, 0, STATE_tmu0_s));
-    if (state->xdir > 0) {
-        addlong(ARM64_ADD_V2D(0, 0, 15));
-    } else {
-        addlong(ARM64_SUB_V2D(0, 0, 15));
-    }
-    addlong(ARM64_STR_Q(0, 0, STATE_tmu0_s));
-
-    /* TMU0 W increment (64-bit) */
-    addlong(ARM64_LDR_X(10, 0, STATE_tmu0_w));
-    addlong(ARM64_LDR_X(11, 1, PARAMS_tmu0_dWdX));
-    if (state->xdir > 0) {
-        addlong(ARM64_ADD_REG_X(10, 10, 11));
-    } else {
-        addlong(ARM64_SUB_REG_X(10, 10, 11));
-    }
-    addlong(ARM64_STR_X(10, 0, STATE_tmu0_w));
-
-    /* Global W increment (64-bit) */
-    addlong(ARM64_LDR_X(10, 0, STATE_w));
-    addlong(ARM64_LDR_X(11, 1, PARAMS_dWdX));
-    if (state->xdir > 0) {
-        addlong(ARM64_ADD_REG_X(10, 10, 11));
-    } else {
-        addlong(ARM64_SUB_REG_X(10, 10, 11));
-    }
-    addlong(ARM64_STR_X(10, 0, STATE_w));
-
-    /* TMU1 s/t/w if dual TMUs */
-    if (voodoo->dual_tmus) {
-        /* TMU1 s/t (128-bit NEON).
-         * STATE_tmu1_s = 520, not 16-byte aligned -- use ADD+LD1/ST1.
-         * TMU1 ST deltas are hoisted in v14 from the prologue. */
-        addlong(ARM64_ADD_IMM_X(16, 0, STATE_tmu1_s)); /* x16 = &state->tmu1_s */
-        addlong(ARM64_LD1_V4S(0, 16));                  /* v0 = {tmu1_s_lo, tmu1_s_hi, tmu1_t_lo, tmu1_t_hi} */
-        if (state->xdir > 0) {
-            addlong(ARM64_ADD_V2D(0, 0, 14));
-        } else {
-            addlong(ARM64_SUB_V2D(0, 0, 14));
-        }
-        addlong(ARM64_ST1_V4S(0, 16)); /* store back via x16 = &state->tmu1_s */
-
-        /* TMU1 W (64-bit) */
-        addlong(ARM64_LDR_X(10, 0, STATE_tmu1_w));
-        addlong(ARM64_LDR_X(11, 1, PARAMS_tmu1_dWdX));
-        if (state->xdir > 0) {
-            addlong(ARM64_ADD_REG_X(10, 10, 11));
-        } else {
-            addlong(ARM64_SUB_REG_X(10, 10, 11));
-        }
-        addlong(ARM64_STR_X(10, 0, STATE_tmu1_w));
-    }
-
-    /* Pixel and texel count increments */
-    if (params->fbzColorPath & FBZCP_TEXTURE_ENABLED) {
-        /* ADD x7, x0, #STATE_pixel_count -- base for LDP/STP (offset exceeds imm7 range) */
-        addlong(ARM64_ADD_IMM_X(7, 0, STATE_pixel_count));
-        /* LDP w4, w5, [x7] -- load pixel_count and texel_count */
-        addlong(ARM64_LDP_OFF_W(4, 5, 7, 0));
-        addlong(ARM64_ADD_IMM(4, 4, 1));
-        if ((params->textureMode[0] & TEXTUREMODE_MASK) == TEXTUREMODE_PASSTHROUGH
-            || (params->textureMode[0] & TEXTUREMODE_LOCAL_MASK) == TEXTUREMODE_LOCAL) {
-            addlong(ARM64_ADD_IMM(5, 5, 1));
-        } else {
-            addlong(ARM64_ADD_IMM(5, 5, 2));
-        }
-        /* STP w4, w5, [x7] -- store pixel_count and texel_count */
-        addlong(ARM64_STP_OFF_W(4, 5, 7, 0));
-    } else {
-        /* Pixel count only (no textures) */
-        addlong(ARM64_LDR_W(4, 0, STATE_pixel_count));
-        addlong(ARM64_ADD_IMM(4, 4, 1));
-        addlong(ARM64_STR_W(4, 0, STATE_pixel_count));
-    }
+    /* All of them, and the counters, are vectors in the order of
+     * pixel_step_rgba and pixel_step_stw, which hold the steps for the
+     * drawing direction. */
+    addlong(ARM64_ADD_V4S(18, 18, 12));
+    addlong(ARM64_ADD_V2S(27, 27, 28));
+    addlong(ARM64_ADD_V2D(19, 19, 23));
+    addlong(ARM64_ADD_V2D(20, 20, 24));
+    addlong(ARM64_ADD_V2D(21, 21, 25));
+    addlong(ARM64_ADD_V2D(22, 22, 26));
+    addlong(ARM64_STP_Q(19, 20, 0, STATE_tmu0_s));
+    addlong(ARM64_STP_Q(21, 22, 0, STATE_tmu1_t));
 
     /* ================================================================
      * X coordinate increment and loop back
@@ -4072,26 +3993,23 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
      * x86-64 ref: lines 3448-3469
      * ================================================================ */
 
-    /* Compute new x from w28. CMP must read old w28 BEFORE MOV w28, w5 overwrites it. */
-    if (state->xdir > 0) {
-        addlong(ARM64_ADD_IMM(5, 28, 1));
-    } else {
-        addlong(ARM64_SUB_IMM(5, 28, 1));
-    }
-
-    /* STR w5, [x0, #STATE_x] */
-    addlong(ARM64_STR_W(5, 0, STATE_x));
-
-    /* CMP w28, w27 -- compare old x against cached STATE_x2 (before update) */
+    /* CMP w28, w27 -- the last pixel is STATE_x2; the ADD/SUB leaves the flags */
     addlong(ARM64_CMP_REG(28, 27));
-    /* update cached STATE_x for next iteration (after CMP reads old value) */
-    addlong(ARM64_MOV_REG(28, 5));
-
+    if (state->xdir > 0) {
+        addlong(ARM64_ADD_IMM(28, 28, 1));
+    } else {
+        addlong(ARM64_SUB_IMM(28, 28, 1));
+    }
     /* B.NE loop_jump_pos */
     {
         int32_t loop_offset = loop_jump_pos - block_pos;
         addlong(ARM64_BCOND(loop_offset, COND_NE));
     }
+
+    /* The colours and z for the next part of the span */
+    addlong(ARM64_ADD_IMM_X(16, 0, STATE_ib));
+    addlong(ARM64_ST1_V4S(18, 16));
+    addlong(ARM64_STR_S(27, 0, STATE_z));
 
     /* ================================================================
      * Epilogue: restore callee-saved registers and return
