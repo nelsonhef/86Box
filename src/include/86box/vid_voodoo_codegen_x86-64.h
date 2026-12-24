@@ -777,6 +777,9 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
     int depth_jump_pos2  = 0;
     int loop_jump_pos    = 0;
     int alpha_used       = voodoo_codegen_alpha_used(params);
+    int tex_alpha_used   = voodoo_codegen_tex_alpha_used(params);
+    /*TMU0 can take TMU1's alpha for its own or as the factor for the colour*/
+    int tex_alpha_used_1 = tex_alpha_used || tc_mselect == TC_MSELECT_AOTHER;
 #if 0
     xmm_01_w = (__m128i)0x0001000100010001ull;
     xmm_ff_w = (__m128i)0x00ff00ff00ff00ffull;
@@ -1193,12 +1196,14 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
         addbyte(0x0f);
         addbyte(0x6e);
         addbyte(0xc0);
-        addbyte(0xc1); /*SHR EAX, 24*/
-        addbyte(0xe8);
-        addbyte(24);
-        addbyte(0x89); /*MOV state->tex_a[RDI], EAX*/
-        addbyte(0x87);
-        addlong(offsetof(voodoo_state_t, tex_a));
+        if (tex_alpha_used) {
+            addbyte(0xc1); /*SHR EAX, 24*/
+            addbyte(0xe8);
+            addbyte(24);
+            addbyte(0x89); /*MOV state->tex_a[RDI], EAX*/
+            addbyte(0x87);
+            addlong(offsetof(voodoo_state_t, tex_a));
+        }
     } else if ((params->textureMode[0] & TEXTUREMODE_MASK) == TEXTUREMODE_PASSTHROUGH) {
         /*TMU0 in pass-through mode, only sample TMU1*/
         block_pos = codegen_texture_fetch(code_block, voodoo, params, state, block_pos, 1);
@@ -1207,12 +1212,14 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
         addbyte(0x0f);
         addbyte(0x6e);
         addbyte(0xc0);
-        addbyte(0xc1); /*SHR EAX, 24*/
-        addbyte(0xe8);
-        addbyte(24);
-        addbyte(0x89); /*MOV state->tex_a[RDI], EAX*/
-        addbyte(0x87);
-        addlong(offsetof(voodoo_state_t, tex_a));
+        if (tex_alpha_used) {
+            addbyte(0xc1); /*SHR EAX, 24*/
+            addbyte(0xe8);
+            addbyte(24);
+            addbyte(0x89); /*MOV state->tex_a[RDI], EAX*/
+            addbyte(0x87);
+            addlong(offsetof(voodoo_state_t, tex_a));
+        }
     } else {
         block_pos = codegen_texture_fetch(code_block, voodoo, params, state, block_pos, 1);
 
@@ -1411,7 +1418,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
             addbyte(0x0f);
             addbyte(0x60);
             addbyte(0xda);
-            if (!tca_sub_clocal_1) {
+            if (!tca_sub_clocal_1 && tex_alpha_used_1) {
                 /*Without an alpha combine TMU1 passes its texel alpha on unchanged*/
                 addbyte(0x44); /*MOV EBX, R8D*/
                 addbyte(0x89);
@@ -1427,7 +1434,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
             }
         }
 
-        if (tca_sub_clocal_1) {
+        if (tca_sub_clocal_1 && tex_alpha_used_1) {
             addbyte(0x44); /*MOV EBX, R8D*/
             addbyte(0x89);
             addbyte(0xc3);
@@ -1680,7 +1687,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
         addbyte(0xd5);
         addbyte(0xcc);
 
-        if (tca_sub_clocal) {
+        if (tca_sub_clocal && tex_alpha_used) {
             addbyte(0x66); /*MOV EBX, XMM7*/
             addbyte(0x0f);
             addbyte(0x7e);
@@ -1705,7 +1712,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
         addbyte(0x6b);
         addbyte(0xc9);
 
-        if (tca_sub_clocal) {
+        if (tca_sub_clocal && tex_alpha_used) {
             addbyte(0xc1); /*SHR EBX, 24*/
             addbyte(0xeb);
             addbyte(24);
@@ -1748,28 +1755,102 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
             addbyte(0xca);
         }
 
-        if (tca_zero_other) {
-            addbyte(0x31); /*XOR EAX, EAX*/
-            addbyte(0xc0);
-        } else {
-            addbyte(0x66); /*MOV EAX, XMM3*/
-            addbyte(0x0f);
-            addbyte(0x7e);
-            addbyte(0xd8);
-            addbyte(0xc1); /*SHR EAX, 24*/
-            addbyte(0xe8);
-            addbyte(24);
-        }
-        if (tca_sub_clocal) {
-            addbyte(0x29); /*SUB EAX, EBX*/
-            addbyte(0xd8);
-        }
-        switch (tca_mselect) {
-            case TCA_MSELECT_ZERO:
-                addbyte(0x31); /*XOR EBX, EBX*/
-                addbyte(0xdb);
-                break;
-            case TCA_MSELECT_CLOCAL:
+        if (tex_alpha_used) {
+            if (tca_zero_other) {
+                addbyte(0x31); /*XOR EAX, EAX*/
+                addbyte(0xc0);
+            } else {
+                addbyte(0x66); /*MOV EAX, XMM3*/
+                addbyte(0x0f);
+                addbyte(0x7e);
+                addbyte(0xd8);
+                addbyte(0xc1); /*SHR EAX, 24*/
+                addbyte(0xe8);
+                addbyte(24);
+            }
+            if (tca_sub_clocal) {
+                addbyte(0x29); /*SUB EAX, EBX*/
+                addbyte(0xd8);
+            }
+            switch (tca_mselect) {
+                case TCA_MSELECT_ZERO:
+                    addbyte(0x31); /*XOR EBX, EBX*/
+                    addbyte(0xdb);
+                    break;
+                case TCA_MSELECT_CLOCAL:
+                    addbyte(0x66); /*MOV EBX, XMM7*/
+                    addbyte(0x0f);
+                    addbyte(0x7e);
+                    addbyte(0xfb);
+                    addbyte(0xc1); /*SHR EBX, 24*/
+                    addbyte(0xeb);
+                    addbyte(24);
+                    break;
+                case TCA_MSELECT_AOTHER:
+                    addbyte(0x66); /*MOV EBX, XMM3*/
+                    addbyte(0x0f);
+                    addbyte(0x7e);
+                    addbyte(0xdb);
+                    addbyte(0xc1); /*SHR EBX, 24*/
+                    addbyte(0xeb);
+                    addbyte(24);
+                    break;
+                case TCA_MSELECT_ALOCAL:
+                    addbyte(0x66); /*MOV EBX, XMM7*/
+                    addbyte(0x0f);
+                    addbyte(0x7e);
+                    addbyte(0xfb);
+                    addbyte(0xc1); /*SHR EBX, 24*/
+                    addbyte(0xeb);
+                    addbyte(24);
+                    break;
+                case TCA_MSELECT_DETAIL:
+                    addbyte(0xbb); /*MOV EBX, params->detail_bias[0]*/
+                    addlong(params->detail_bias[0]);
+                    addbyte(0x2b); /*SUB EBX, state->lod*/
+                    addbyte(0x9f);
+                    addlong(offsetof(voodoo_state_t, lod));
+                    addbyte(0xba); /*MOV EDX, params->detail_max[0]*/
+                    addlong(params->detail_max[0]);
+                    addbyte(0xc1); /*SHL EBX, params->detail_scale[0]*/
+                    addbyte(0xe3);
+                    addbyte(params->detail_scale[0]);
+                    addbyte(0x39); /*CMP EBX, EDX*/
+                    addbyte(0xd3);
+                    addbyte(0x0f); /*CMOVNL EBX, EDX*/
+                    addbyte(0x4d);
+                    addbyte(0xda);
+                    break;
+                case TCA_MSELECT_LOD_FRAC:
+                    addbyte(0x8b); /*MOV EBX, state->lod_frac[0]*/
+                    addbyte(0x9f);
+                    addlong(offsetof(voodoo_state_t, lod_frac[0]));
+                    break;
+            }
+            if (params->textureMode[0] & TEXTUREMODE_TRILINEAR) {
+                addbyte(0x41); /*XOR EBX, R13(i_00_ff_w)[ECX*4]*/
+                addbyte(0x33);
+                addbyte(0x5c);
+                addbyte(0x8d);
+                addbyte(0);
+            } else if (!tca_reverse_blend) {
+                addbyte(0x81); /*XOR EBX, 0xFF*/
+                addbyte(0xf3);
+                addlong(0xff);
+            }
+
+            addbyte(0x83); /*ADD EBX, 1*/
+            addbyte(0xc3);
+            addbyte(1);
+            addbyte(0x0f); /*IMUL EAX, EBX*/
+            addbyte(0xaf);
+            addbyte(0xc3);
+            addbyte(0x31); /*XOR EDX, EDX*/
+            addbyte(0xd2);
+            addbyte(0xc1); /*SAR EAX, 8*/
+            addbyte(0xf8);
+            addbyte(8);
+            if (tca_add_clocal || tca_add_alocal) {
                 addbyte(0x66); /*MOV EBX, XMM7*/
                 addbyte(0x0f);
                 addbyte(0x7e);
@@ -1777,100 +1858,28 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
                 addbyte(0xc1); /*SHR EBX, 24*/
                 addbyte(0xeb);
                 addbyte(24);
-                break;
-            case TCA_MSELECT_AOTHER:
-                addbyte(0x66); /*MOV EBX, XMM3*/
-                addbyte(0x0f);
-                addbyte(0x7e);
-                addbyte(0xdb);
-                addbyte(0xc1); /*SHR EBX, 24*/
-                addbyte(0xeb);
-                addbyte(24);
-                break;
-            case TCA_MSELECT_ALOCAL:
-                addbyte(0x66); /*MOV EBX, XMM7*/
-                addbyte(0x0f);
-                addbyte(0x7e);
-                addbyte(0xfb);
-                addbyte(0xc1); /*SHR EBX, 24*/
-                addbyte(0xeb);
-                addbyte(24);
-                break;
-            case TCA_MSELECT_DETAIL:
-                addbyte(0xbb); /*MOV EBX, params->detail_bias[0]*/
-                addlong(params->detail_bias[0]);
-                addbyte(0x2b); /*SUB EBX, state->lod*/
-                addbyte(0x9f);
-                addlong(offsetof(voodoo_state_t, lod));
-                addbyte(0xba); /*MOV EDX, params->detail_max[0]*/
-                addlong(params->detail_max[0]);
-                addbyte(0xc1); /*SHL EBX, params->detail_scale[0]*/
-                addbyte(0xe3);
-                addbyte(params->detail_scale[0]);
-                addbyte(0x39); /*CMP EBX, EDX*/
-                addbyte(0xd3);
-                addbyte(0x0f); /*CMOVNL EBX, EDX*/
-                addbyte(0x4d);
-                addbyte(0xda);
-                break;
-            case TCA_MSELECT_LOD_FRAC:
-                addbyte(0x8b); /*MOV EBX, state->lod_frac[0]*/
-                addbyte(0x9f);
-                addlong(offsetof(voodoo_state_t, lod_frac[0]));
-                break;
-        }
-        if (params->textureMode[0] & TEXTUREMODE_TRILINEAR) {
-            addbyte(0x41); /*XOR EBX, R13(i_00_ff_w)[ECX*4]*/
-            addbyte(0x33);
-            addbyte(0x5c);
-            addbyte(0x8d);
-            addbyte(0);
-        } else if (!tca_reverse_blend) {
-            addbyte(0x81); /*XOR EBX, 0xFF*/
-            addbyte(0xf3);
+                addbyte(0x01); /*ADD EAX, EBX*/
+                addbyte(0xd8);
+            }
+            addbyte(0x0f); /*CMOVS EAX, EDX*/
+            addbyte(0x48);
+            addbyte(0xc2);
+            addbyte(0xba); /*MOV EDX, 0xff*/
             addlong(0xff);
-        }
-
-        addbyte(0x83); /*ADD EBX, 1*/
-        addbyte(0xc3);
-        addbyte(1);
-        addbyte(0x0f); /*IMUL EAX, EBX*/
-        addbyte(0xaf);
-        addbyte(0xc3);
-        addbyte(0x31); /*XOR EDX, EDX*/
-        addbyte(0xd2);
-        addbyte(0xc1); /*SAR EAX, 8*/
-        addbyte(0xf8);
-        addbyte(8);
-        if (tca_add_clocal || tca_add_alocal) {
-            addbyte(0x66); /*MOV EBX, XMM7*/
-            addbyte(0x0f);
-            addbyte(0x7e);
-            addbyte(0xfb);
-            addbyte(0xc1); /*SHR EBX, 24*/
-            addbyte(0xeb);
-            addbyte(24);
-            addbyte(0x01); /*ADD EAX, EBX*/
-            addbyte(0xd8);
-        }
-        addbyte(0x0f); /*CMOVS EAX, EDX*/
-        addbyte(0x48);
-        addbyte(0xc2);
-        addbyte(0xba); /*MOV EDX, 0xff*/
-        addlong(0xff);
-        addbyte(0x3d); /*CMP EAX, 0xff*/
-        addlong(0xff);
-        addbyte(0x0f); /*CMOVA EAX, EDX*/
-        addbyte(0x47);
-        addbyte(0xc2);
-        if (tca_invert_output) {
-            addbyte(0x35); /*XOR EAX, 0xff*/
+            addbyte(0x3d); /*CMP EAX, 0xff*/
             addlong(0xff);
-        }
+            addbyte(0x0f); /*CMOVA EAX, EDX*/
+            addbyte(0x47);
+            addbyte(0xc2);
+            if (tca_invert_output) {
+                addbyte(0x35); /*XOR EAX, 0xff*/
+                addlong(0xff);
+            }
 
-        addbyte(0x89); /*MOV state->tex_a[EDI], EAX*/
-        addbyte(0x87);
-        addlong(offsetof(voodoo_state_t, tex_a));
+            addbyte(0x89); /*MOV state->tex_a[EDI], EAX*/
+            addbyte(0x87);
+            addlong(offsetof(voodoo_state_t, tex_a));
+        }
 
         addbyte(0xf3); /*MOVQ XMM0, XMM1*/
         addbyte(0x0f);
@@ -2674,7 +2683,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
         addlong(0);
     }
 
-    if (params->alphaMode & (1 << 4)) {
+    if (voodoo_codegen_blend_used(params)) {
         if (params->fbzMode & FBZ_ALPHA_ENABLE) {
             addbyte(0x8b); /*MOV EBX, state->x[EDI]*/
             addbyte(0x9f);

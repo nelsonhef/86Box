@@ -1926,6 +1926,10 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
     int depth_jump_pos   = 0;
     int depth_jump_pos2  = 0;
     int loop_jump_pos    = 0;
+    int alpha_used       = (params->alphaMode & ((1 << 0) | (1 << 4))) && voodoo_codegen_alpha_used(params);
+    int tex_alpha_used   = voodoo_codegen_tex_alpha_used(params);
+    /* TMU0 can take TMU1's alpha for its own or as the factor for the colour */
+    int tex_alpha_used_1 = tex_alpha_used || tc_mselect == TC_MSELECT_AOTHER;
 
     arm64_codegen_begin_emit();
 
@@ -2545,20 +2549,24 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
 
             /* FMOV s0, w4 -- move texel to NEON v0 */
             addlong(ARM64_FMOV_S_W(0, 4));
-            /* LSR w4, w4, #24 -- extract alpha */
-            addlong(ARM64_LSR_IMM(4, 4, 24));
-            /* STR w4, [x0, #STATE_tex_a] */
-            addlong(ARM64_STR_W(4, 0, STATE_tex_a));
+            if (tex_alpha_used) {
+                /* LSR w4, w4, #24 -- extract alpha */
+                addlong(ARM64_LSR_IMM(4, 4, 24));
+                /* STR w4, [x0, #STATE_tex_a] */
+                addlong(ARM64_STR_W(4, 0, STATE_tex_a));
+            }
         } else if ((params->textureMode[0] & TEXTUREMODE_MASK) == TEXTUREMODE_PASSTHROUGH) {
             /* TMU0 in pass-through mode, only sample TMU1 */
             block_pos = codegen_texture_fetch(code_block, voodoo, params, state, block_pos, 1);
 
             /* FMOV s0, w4 */
             addlong(ARM64_FMOV_S_W(0, 4));
-            /* LSR w4, w4, #24 */
-            addlong(ARM64_LSR_IMM(4, 4, 24));
-            /* STR w4, [x0, #STATE_tex_a] */
-            addlong(ARM64_STR_W(4, 0, STATE_tex_a));
+            if (tex_alpha_used) {
+                /* LSR w4, w4, #24 -- extract alpha */
+                addlong(ARM64_LSR_IMM(4, 4, 24));
+                /* STR w4, [x0, #STATE_tex_a] */
+                addlong(ARM64_STR_W(4, 0, STATE_tex_a));
+            }
         } else {
             /* Dual-TMU texture combine path.
              * (See NOTE ON VARIABLE SCOPE at the top of voodoo_generate()
@@ -2697,7 +2705,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
                 addlong(ARM64_SQXTUN_8B_8H(3, 1));
 
                 /* If tca_sub_clocal_1, extract alpha from packed result */
-                if (tca_sub_clocal_1) {
+                if (tca_sub_clocal_1 && tex_alpha_used_1) {
                     addlong(ARM64_FMOV_W_S(5, 3));  /* w5 = packed BGRA */
                 }
 
@@ -2706,7 +2714,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
             }
 
             /* ---- TCA (texture combine alpha) for TMU1 ---- */
-            if (tca_sub_clocal_1) {
+            if (tca_sub_clocal_1 && tex_alpha_used_1) {
                 /* w5 = packed result (from FMOV above), extract alpha */
                 addlong(ARM64_LSR_IMM(5, 5, 24));
 
@@ -2901,88 +2909,90 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
             addlong(ARM64_SQXTUN_8B_8H(3, 3));   /* v3 = packed TMU1 */
             addlong(ARM64_SQXTUN_8B_8H(1, 1));   /* v1 = packed combined RGB */
 
-            /* ---- TCA (alpha combine for TMU0) ----
-             * w13 already holds TMU0 alpha, extracted before the SMULL above. */
+            if (tex_alpha_used) {
+                /* ---- TCA (alpha combine for TMU0) ----
+                 * w13 already holds TMU0 alpha, extracted before the SMULL above. */
 
-            if (tca_zero_other) {
-                addlong(ARM64_MOV_ZERO(4));
-            } else {
-                /* Other alpha = TMU1 alpha */
-                addlong(ARM64_FMOV_W_S(4, 3));
-                addlong(ARM64_LSR_IMM(4, 4, 24));
+                if (tca_zero_other) {
+                    addlong(ARM64_MOV_ZERO(4));
+                } else {
+                    /* Other alpha = TMU1 alpha */
+                    addlong(ARM64_FMOV_W_S(4, 3));
+                    addlong(ARM64_LSR_IMM(4, 4, 24));
+                }
+
+                if (tca_sub_clocal) {
+                    addlong(ARM64_SUB_REG(4, 4, 5));  /* w5 = TMU0 alpha */
+                }
+
+                switch (tca_mselect) {
+                    case TCA_MSELECT_ZERO:
+                        addlong(ARM64_MOV_ZERO(5));
+                        break;
+                    case TCA_MSELECT_CLOCAL:
+                        /* w5 = TMU0 alpha (from w13) */
+                        addlong(ARM64_MOV_REG(5, 13));
+                        break;
+                    case TCA_MSELECT_AOTHER:
+                        addlong(ARM64_FMOV_W_S(5, 3));
+                        addlong(ARM64_LSR_IMM(5, 5, 24));
+                        break;
+                    case TCA_MSELECT_ALOCAL:
+                        /* w5 = TMU0 alpha (from w13) */
+                        addlong(ARM64_MOV_REG(5, 13));
+                        break;
+                    case TCA_MSELECT_DETAIL:
+                        addlong(ARM64_MOVZ_W(5, params->detail_bias[0] & 0xFFFF));
+                        if (params->detail_bias[0] >> 16)
+                            addlong(ARM64_MOVK_W_16(5, params->detail_bias[0] >> 16));
+                        addlong(ARM64_LDR_W(10, 0, STATE_lod));
+                        addlong(ARM64_SUB_REG(5, 5, 10));
+                        addlong(ARM64_MOVZ_W(11, params->detail_max[0] & 0xFFFF));
+                        if (params->detail_max[0] >> 16)
+                            addlong(ARM64_MOVK_W_16(11, params->detail_max[0] >> 16));
+                        if (params->detail_scale[0])
+                            addlong(ARM64_LSL_IMM(5, 5, params->detail_scale[0]));
+                        addlong(ARM64_CMP_REG(5, 11));
+                        addlong(ARM64_CSEL(5, 11, 5, COND_GE));
+                        break;
+                    case TCA_MSELECT_LOD_FRAC:
+                        addlong(ARM64_LDR_W(5, 0, STATE_lod_frac_n(0)));
+                        break;
+                }
+
+                /* Apply tca reverse blend */
+                if (params->textureMode[0] & TEXTUREMODE_TRILINEAR) {
+                    addlong(ARM64_LDR_W_REG_LSL2(10, 23, 6));
+                    addlong(ARM64_EOR_REG(5, 5, 10));
+                } else if (!tca_reverse_blend) {
+                    addlong(ARM64_EOR_MASK(5, 5, 8));  /* XOR with 0xFF */
+                }
+
+                /* ADD w5, w5, #1 */
+                addlong(ARM64_ADD_IMM(5, 5, 1));
+                /* MUL w4, w4, w5 */
+                addlong(ARM64_MUL(4, 4, 5));
+                /* ASR w4, w4, #8 */
+                addlong(ARM64_ASR_IMM(4, 4, 8));
+
+                if (tca_add_clocal || tca_add_alocal) {
+                    /* ADD w4, w4, w13 -- TMU0 alpha from w13 */
+                    addlong(ARM64_ADD_REG(4, 4, 13));
+                }
+
+                /* Clamp: if negative, 0; if > 0xFF, 0xFF */
+                addlong(ARM64_MOVZ_W(10, 0xFF));
+                addlong(ARM64_BIC_REG_ASR(4, 4, 4, 31));   /* zero if negative */
+                addlong(ARM64_CMP_IMM(4, 0xFF));
+                addlong(ARM64_CSEL(4, 10, 4, COND_HI));    /* cap at 0xFF */
+
+                if (tca_invert_output) {
+                    addlong(ARM64_EOR_MASK(4, 4, 8));  /* XOR with 0xFF */
+                }
+
+                /* Store tex_a: STR w4, [x0, #STATE_tex_a] */
+                addlong(ARM64_STR_W(4, 0, STATE_tex_a));
             }
-
-            if (tca_sub_clocal) {
-                addlong(ARM64_SUB_REG(4, 4, 5));  /* w5 = TMU0 alpha */
-            }
-
-            switch (tca_mselect) {
-                case TCA_MSELECT_ZERO:
-                    addlong(ARM64_MOV_ZERO(5));
-                    break;
-                case TCA_MSELECT_CLOCAL:
-                    /* w5 = TMU0 alpha (from w13) */
-                    addlong(ARM64_MOV_REG(5, 13));
-                    break;
-                case TCA_MSELECT_AOTHER:
-                    addlong(ARM64_FMOV_W_S(5, 3));
-                    addlong(ARM64_LSR_IMM(5, 5, 24));
-                    break;
-                case TCA_MSELECT_ALOCAL:
-                    /* w5 = TMU0 alpha (from w13) */
-                    addlong(ARM64_MOV_REG(5, 13));
-                    break;
-                case TCA_MSELECT_DETAIL:
-                    addlong(ARM64_MOVZ_W(5, params->detail_bias[0] & 0xFFFF));
-                    if (params->detail_bias[0] >> 16)
-                        addlong(ARM64_MOVK_W_16(5, params->detail_bias[0] >> 16));
-                    addlong(ARM64_LDR_W(10, 0, STATE_lod));
-                    addlong(ARM64_SUB_REG(5, 5, 10));
-                    addlong(ARM64_MOVZ_W(11, params->detail_max[0] & 0xFFFF));
-                    if (params->detail_max[0] >> 16)
-                        addlong(ARM64_MOVK_W_16(11, params->detail_max[0] >> 16));
-                    if (params->detail_scale[0])
-                        addlong(ARM64_LSL_IMM(5, 5, params->detail_scale[0]));
-                    addlong(ARM64_CMP_REG(5, 11));
-                    addlong(ARM64_CSEL(5, 11, 5, COND_GE));
-                    break;
-                case TCA_MSELECT_LOD_FRAC:
-                    addlong(ARM64_LDR_W(5, 0, STATE_lod_frac_n(0)));
-                    break;
-            }
-
-            /* Apply tca reverse blend */
-            if (params->textureMode[0] & TEXTUREMODE_TRILINEAR) {
-                addlong(ARM64_LDR_W_REG_LSL2(10, 23, 6));
-                addlong(ARM64_EOR_REG(5, 5, 10));
-            } else if (!tca_reverse_blend) {
-                addlong(ARM64_EOR_MASK(5, 5, 8));  /* XOR with 0xFF */
-            }
-
-            /* ADD w5, w5, #1 */
-            addlong(ARM64_ADD_IMM(5, 5, 1));
-            /* MUL w4, w4, w5 */
-            addlong(ARM64_MUL(4, 4, 5));
-            /* ASR w4, w4, #8 */
-            addlong(ARM64_ASR_IMM(4, 4, 8));
-
-            if (tca_add_clocal || tca_add_alocal) {
-                /* ADD w4, w4, w13 -- TMU0 alpha from w13 */
-                addlong(ARM64_ADD_REG(4, 4, 13));
-            }
-
-            /* Clamp: if negative, 0; if > 0xFF, 0xFF */
-            addlong(ARM64_MOVZ_W(10, 0xFF));
-            addlong(ARM64_BIC_REG_ASR(4, 4, 4, 31));   /* zero if negative */
-            addlong(ARM64_CMP_IMM(4, 0xFF));
-            addlong(ARM64_CSEL(4, 10, 4, COND_HI));    /* cap at 0xFF */
-
-            if (tca_invert_output) {
-                addlong(ARM64_EOR_MASK(4, 4, 8));  /* XOR with 0xFF */
-            }
-
-            /* Store tex_a: STR w4, [x0, #STATE_tex_a] */
-            addlong(ARM64_STR_W(4, 0, STATE_tex_a));
 
             /* Move final combined RGB to v0 (v1 has the combined result) */
             addlong(ARM64_MOV_V(0, 1));
@@ -3150,7 +3160,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
      * Only needed if alpha test or alpha blend is enabled.
      * alphaMode bit 0 = alpha test enable, bit 4 = alpha blend enable.
      * ---------------------------------------------------------------- */
-    if (params->alphaMode & ((1 << 0) | (1 << 4))) {
+    if (alpha_used) {
         /* a_other (EBX) -> w14 */
         switch (a_sel) {
             case A_SEL_ITER_A:
@@ -3319,7 +3329,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
      * At this point w12 = (cca_zero_other ? 0 : a_other) - (cca_sub_clocal ? a_local : 0)
      * w14 = a_other, w15 = a_local
      * ---------------------------------------------------------------- */
-    if (params->alphaMode & ((1 << 0) | (1 << 4))) {
+    if (alpha_used) {
         if (!(cca_mselect == 0 && cca_reverse_blend == 0)) {
             /* w4 = cca blend factor */
             switch (cca_mselect) {
@@ -3351,7 +3361,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
 
     /* Broadcast alpha combine result (w12) to v3 for CC_MSELECT_AOTHER before cca_add modifies it */
     if (!(cc_mselect == 0 && cc_reverse_blend == 0) && cc_mselect == CC_MSELECT_AOTHER) {
-        if (params->alphaMode & ((1 << 0) | (1 << 4))) {
+        if (alpha_used) {
             addlong(ARM64_DUP_V4H_GPR(3, 12));
         } else {
             addlong(ARM64_MOVI_V2D_ZERO(3));
@@ -3359,12 +3369,12 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
     }
 
     /* cca_add: add a_local to result */
-    if (cca_add && (params->alphaMode & ((1 << 0) | (1 << 4)))) {
+    if (cca_add && alpha_used) {
         addlong(ARM64_ADD_REG(12, 12, 15));
     }
 
     /* Clamp alpha result to [0, 0xFF] */
-    if (params->alphaMode & ((1 << 0) | (1 << 4))) {
+    if (alpha_used) {
         addlong(ARM64_MOVZ_W(10, 0xFF));
         addlong(ARM64_BIC_REG_ASR(12, 12, 12, 31));  /* zero if negative */
         addlong(ARM64_CMP_IMM(12, 0xFF));
@@ -3394,7 +3404,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
                 break;
             case CC_MSELECT_ALOCAL:
                 /* Broadcast a_local (w15) to all 4 lanes of v3 */
-                if (params->alphaMode & ((1 << 0) | (1 << 4))) {
+                if (alpha_used) {
                     addlong(ARM64_DUP_V4H_GPR(3, 15));
                 } else {
                     /* Need to compute a_local if not done above */
@@ -3737,7 +3747,7 @@ voodoo_generate(uint8_t *code_block, voodoo_t *voodoo, voodoo_params_t *params, 
      *   w5  = dst alpha (EBX in x86-64), doubled for table index
      *   x8  = fb_mem, x9 = aux_mem (pinned from prologue)
      * ================================================================== */
-    if (params->alphaMode & (1 << 4)) {
+    if (voodoo_codegen_blend_used(params)) {
         /* Load dest alpha from aux buffer if alpha-buffer enabled */
         if (params->fbzMode & FBZ_ALPHA_ENABLE) {
             /* Load x coordinate for aux buffer (tiled or linear) */

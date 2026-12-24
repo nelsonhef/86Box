@@ -827,23 +827,55 @@ voodoo_codegen_tiled_key(const voodoo_params_t *params)
     return (params->col_tiled ? 1 : 0) | (params->aux_tiled ? 2 : 0);
 }
 
-#if (defined __amd64__ || defined _M_X64)
-/*Whether a block needs a_other, a_local and the combined alpha: for the alpha test, alpha blending,
+#if (defined __amd64__ || defined _M_X64 || defined __aarch64__ || defined _M_ARM64)
+/*Whether the drawn alpha goes to the alpha planes.*/
+static inline int
+voodoo_codegen_alpha_written(const voodoo_params_t *params)
+{
+    return (params->fbzMode & (FBZ_DEPTH_WMASK | FBZ_ALPHA_ENABLE)) == (FBZ_DEPTH_WMASK | FBZ_ALPHA_ENABLE);
+}
+
+/*Whether a block has to blend. Games leave blending on with the factors one and zero for opaque
+  surfaces, which gives the source colour back.*/
+static inline int
+voodoo_codegen_blend_used(const voodoo_params_t *params)
+{
+    if (!(params->alphaMode & (1 << 4)))
+        return 0;
+    return src_afunc != AFUNC_AONE || dest_afunc != AFUNC_AZERO || voodoo_codegen_alpha_written(params);
+}
+
+/*Whether a block needs a_other, a_local and the combined alpha: for the alpha test, the blend factors,
   the alpha mask, the colour combine, or the alpha planes.*/
 static inline int
 voodoo_codegen_alpha_used(const voodoo_params_t *params)
 {
-    if (params->alphaMode & ((1 << 0) | (1 << 4)))
+    if ((params->alphaMode & (1 << 0)) && alpha_func != AFUNC_NEVER && alpha_func != AFUNC_ALWAYS)
         return 1;
     if (params->fbzMode & FBZ_ALPHA_MASK)
         return 1;
-    if (!(cc_mselect == 0 && cc_reverse_blend == 0) && (cc_mselect == CC_MSELECT_AOTHER || cc_mselect == CC_MSELECT_ALOCAL))
+    if (cc_mselect == CC_MSELECT_AOTHER || cc_mselect == CC_MSELECT_ALOCAL || cc_add == CC_ADD_ALOCAL)
         return 1;
-    if (cc_add == CC_ADD_ALOCAL)
-        return 1;
-    return (params->fbzMode & (FBZ_DEPTH_WMASK | FBZ_ALPHA_ENABLE)) == (FBZ_DEPTH_WMASK | FBZ_ALPHA_ENABLE);
+    if (voodoo_codegen_blend_used(params)) {
+        if (src_afunc == AFUNC_ASRC_ALPHA || src_afunc == AFUNC_AOMSRC_ALPHA || src_afunc == AFUNC_ASATURATE)
+            return 1;
+        if (dest_afunc == AFUNC_ASRC_ALPHA || dest_afunc == AFUNC_AOMSRC_ALPHA)
+            return 1;
+    }
+    return voodoo_codegen_alpha_written(params);
 }
 
+/*Whether a block needs the alpha of the texture units' output.*/
+static inline int
+voodoo_codegen_tex_alpha_used(const voodoo_params_t *params)
+{
+    if (cc_mselect == CC_MSELECT_TEX || cc_localselect_override)
+        return 1;
+    return voodoo_codegen_alpha_used(params) && (a_sel == A_SEL_TEX || cca_mselect == CCA_MSELECT_TEX);
+}
+#endif
+
+#if (defined __amd64__ || defined _M_X64)
 #    include <86box/vid_voodoo_codegen_x86-64.h>
 #elif (defined __aarch64__ || defined _M_ARM64)
 #    include <86box/vid_voodoo_codegen_arm64.h>
