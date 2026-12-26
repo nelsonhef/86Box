@@ -2258,7 +2258,10 @@ banshee_cmd_read(banshee_t *banshee, uint32_t addr)
             break;
 
         default:
-            fatal("Unknown banshee_cmd_read 0x%08x (reg 0x%03x)\n", addr, addr & 0x1fc);
+            /* Reserved and unimplemented registers read as all ones rather than stopping the
+               emulator: the ABIT BX6's BIOS setup reads 0x018 with a Voodoo3 fitted. */
+            banshee_log("Unknown banshee_cmd_read 0x%08x (reg 0x%03x)\n", addr, addr & 0x1fc);
+            break;
     }
 
     return ret;
