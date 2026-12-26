@@ -4598,12 +4598,6 @@ msgstr "Висока"
 msgid "Draft font"
 msgstr "Чернетковий шрифт"
 
-msgid "Dot Matrix"
-msgstr "Матричний"
-
-msgid "Dot Matrix Mono"
-msgstr "Матричний (монохром)"
-
 msgid "Auto LF"
 msgstr "Автоматичне перенесення"
 

@@ -4630,12 +4630,6 @@ msgstr "(Near) Letter"
 msgid "Draft font"
 msgstr "Γραμματοσειρά πρόχειρης εκτύπωσης"
 
-msgid "Dot Matrix"
-msgstr "Εκτυπωτής ακίδων"
-
-msgid "Dot Matrix Mono"
-msgstr "Μονόχρωμος εκτυπωτής ακίδων"
-
 msgid "Auto LF"
 msgstr "Αυτόματο LF"
 
