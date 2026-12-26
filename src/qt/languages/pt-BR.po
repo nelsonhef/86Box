@@ -4515,12 +4515,6 @@ msgstr "(Próxima a) Carta"
 msgid "Draft font"
 msgstr ""
 
-msgid "Dot Matrix"
-msgstr ""
-
-msgid "Dot Matrix Mono"
-msgstr ""
-
 msgid "Auto LF"
 msgstr "Quebra automática de linha"
 
